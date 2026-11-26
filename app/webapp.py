@@ -20,9 +20,19 @@ from typing import List
 
 from flask import Flask, jsonify, render_template, request
 
-from .engine import Sheet, ValidationError
+from .engine import (
+    Sheet,
+    ValidationError,
+    resolve_parallelism,
+    resolve_start_method,
+)
 from .sample_data import SAMPLE_SHEETS
-from .storage import ContradictionError, StorageError, Store
+from .storage import (
+    ComputeFailedError,
+    ContradictionError,
+    StorageError,
+    Store,
+)
 
 
 def _parse_sheet(payload: dict, sid_forced: str = None) -> Sheet:
@@ -45,10 +55,18 @@ def _parse_sheet(payload: dict, sid_forced: str = None) -> Sheet:
     )
 
 
-def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -> Flask:
+def create_app(
+    db_path: str = None,
+    datum: str = None,
+    span_limit: int = None,
+    parallelism: int = None,
+) -> Flask:
     db_path = db_path or os.environ.get("DATUM_DB", "/data/datum.db")
     datum = datum or os.environ.get("DATUM_POINT", "D0")
     span_limit = int(span_limit or os.environ.get("SPAN_LIMIT", "20"))
+    k = resolve_parallelism(parallelism)
+    # 启动即校验并行相关配置，避免首个提交才暴露配置错误
+    resolve_start_method()
 
     app = Flask(__name__)
 
@@ -56,7 +74,8 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
     def _localtime(value: float) -> str:
         return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
 
-    app.config["STORE"] = Store(db_path, datum=datum, span_limit=span_limit)
+    app.config["STORE"] = Store(db_path, datum=datum, span_limit=span_limit,
+                                parallelism=k)
     store: Store = app.config["STORE"]
 
     @app.get("/")
@@ -69,6 +88,7 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
             sheets=sheets,
             datum=store.datum,
             span_limit=store.span_limit,
+            parallelism=store.parallelism,
         )
 
     @app.get("/healthz")
@@ -103,7 +123,7 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
             return jsonify({"error": "字段 sheets 必须是非空数组"}), 400
         try:
             parsed: List[Sheet] = [_parse_sheet(item) for item in raw_list]
-            report, _ = store.submit_batch(parsed, replaced_ids=[])
+            store.submit_batch(parsed, replaced_ids=[])
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
         except ContradictionError as exc:
@@ -111,6 +131,8 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
                 "error": str(exc),
                 "contradictions": _contradiction_payload(exc),
             }), 409
+        except ComputeFailedError as exc:
+            return jsonify({"error": "核算失败，已保留现行单据与改正表：%s" % exc}), 500
         except StorageError as exc:
             return jsonify({"error": "保存失败，已保留现行单据和改正表：%s" % exc}), 500
         return jsonify({"ok": True, "report": store.latest_snapshot()}), 201
@@ -126,7 +148,7 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
             existing = store.get_sheet(sid)
             if existing is None:
                 return jsonify({"error": "编号 %s 不存在，不能换报；补交请用 POST" % sid}), 404
-            report, _ = store.submit_batch([sheet], replaced_ids=[sid])
+            store.submit_batch([sheet], replaced_ids=[sid])
         except ValidationError as exc:
             return jsonify({"error": str(exc)}), 400
         except ContradictionError as exc:
@@ -134,6 +156,8 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
                 "error": str(exc),
                 "contradictions": _contradiction_payload(exc),
             }), 409
+        except ComputeFailedError as exc:
+            return jsonify({"error": "核算失败，已保留现行单据与改正表：%s" % exc}), 500
         except StorageError as exc:
             return jsonify({"error": "保存失败，已保留现行单据和改正表：%s" % exc}), 500
         return jsonify({"ok": True, "report": store.latest_snapshot()})
@@ -143,10 +167,12 @@ def create_app(db_path: str = None, datum: str = None, span_limit: int = None) -
         if store.list_sheets():
             return jsonify({"error": "库内已有联测单，样例载入已拒绝（避免覆盖现行数据）"}), 409
         try:
-            report = store.replace_all(SAMPLE_SHEETS)
+            store.replace_all(SAMPLE_SHEETS)
         except ContradictionError as exc:
             return jsonify({"error": str(exc),
                             "contradictions": _contradiction_payload(exc)}), 409
+        except ComputeFailedError as exc:
+            return jsonify({"error": "核算失败，已保留现行单据与改正表：%s" % exc}), 500
         except StorageError as exc:
             return jsonify({"error": str(exc)}), 500
         return jsonify({"ok": True, "report": store.latest_snapshot()}), 201

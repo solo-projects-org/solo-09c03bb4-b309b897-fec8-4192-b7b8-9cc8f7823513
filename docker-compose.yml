@@ -9,6 +9,11 @@ services:
       DATUM_DB: /data/datum.db
       DATUM_POINT: D0
       SPAN_LIMIT: "20"
+      # 撤单复算并行度 K：1=串行，>1=多进程并行（最多 K 项已派发未归并）。
+      # 可在此直接改数值，或用 `DATUM_PARALLELISM=6 docker compose up` 覆盖。
+      DATUM_PARALLELISM: "${DATUM_PARALLELISM:-4}"
+      # 可选：进程池启动方式。留空=自动（多线程服务用 forkserver，单线程用 fork）
+      DATUM_MP_START_METHOD: "${DATUM_MP_START_METHOD:-forkserver}"
       LOAD_SAMPLE_ON_EMPTY: "1"
     volumes:
       - datum-data:/data

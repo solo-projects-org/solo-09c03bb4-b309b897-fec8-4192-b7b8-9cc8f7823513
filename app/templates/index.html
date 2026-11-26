@@ -47,7 +47,7 @@
 <body>
 <header>
   <h1>港区水深基准改正表</h1>
-  <div class="sub">基准零点 {{ datum }} 改正量固定为 0；高差单位毫米；稳健区间 = 覆盖撤掉任一张联测单后所有可能改正量的最窄闭区间；跨度 ≤ {{ span_limit }} mm 且有界方可合图。</div>
+  <div class="sub">基准零点 {{ datum }} 改正量固定为 0；高差单位毫米；稳健区间 = 覆盖撤掉任一张联测单后所有可能改正量的最窄闭区间；跨度 ≤ {{ span_limit }} mm 且有界方可合图。撤单复算并行度 K={{ parallelism }}{% if parallelism > 1 %}（多进程并行；单次最多 {{ parallelism }} 项已派发未归并）{% else %}（串行）{% endif %}。</div>
 </header>
 <main>
 
@@ -66,6 +66,7 @@
   <div class="actions">
     <button type="button" class="secondary" id="sample-btn">载入样例（仅空库可用）</button>
     <span class="pill">同编号提交＝按号换报；新编号＝补交。失败时现行单据与改正表不变。</span>
+    <span class="pill">撤单复算并行度 K={{ parallelism }}</span>
   </div>
   <div id="msg"></div>
   <div id="conflicts"></div>
@@ -76,6 +77,8 @@
     {% if snapshot %}
       <span class="muted" style="font-weight:400;font-size:12px">
         核算时间：{{ snapshot.computed_at | localtime }}｜单据 {{ snapshot.sheet_count }} 张｜零点 {{ snapshot.point_count }} 个
+        ｜并行度 K={{ snapshot.parallelism or 1 }}｜本次撤单复算 {{ snapshot.recompute_jobs or 0 }} 项
+        （峰值在途 {{ snapshot.max_pending or 0 }}，实际进程 {{ snapshot.workers_used or 0 }}）
       </span>
     {% endif %}
   </h2>
@@ -167,7 +170,12 @@ document.getElementById('sheet-form').addEventListener('submit', async (ev) => {
     const body = isReplace ? JSON.stringify(payload) : JSON.stringify({sheets: [payload]});
     const resp = await fetch(url, {method, headers: {'Content-Type': 'application/json'}, body});
     const data = await resp.json();
-    if (resp.ok) { setMsg('提交成功，单据与改正表已同时生效。', true); showConflicts([]); setTimeout(()=>location.reload(), 600); }
+    if (resp.ok) {
+      const r = data.report || {};
+      setMsg('提交成功，单据与改正表已同时生效。本次撤单复算 ' + (r.recompute_jobs || 0) +
+             ' 项（并行度 K=' + (r.parallelism || 1) + '，峰值在途 ' + (r.max_pending || 0) + '）。', true);
+      showConflicts([]); setTimeout(()=>location.reload(), 700);
+    }
     else { setMsg(data.error || '提交失败', false); showConflicts(data.contradictions); }
   } catch (e) { setMsg('网络错误：' + e, false); }
 });

@@ -18,19 +18,57 @@ h_v >= -d_rev(D0, v)（即 -d(v, D0)）。
 rob_lo_v = min_{删除单据 e} 可行下界，rob_hi_v = max_{删除单据 e} 可行上界，
 删除后与 D0 断开则该方向无界。只对真正参与某条最短路的单据重新求解，
 桥（删除即断开基准的单据）直接由 Tarjan 一次扫描判定，避免逐单重算全港。
+
+并行
+----
+各撤单复算项彼此独立，可交给多个进程并行完成（并行度 K，K=1 为串行）。
+调度窗口保证"已派发但尚未归并"的项不超过 K；任一项完成即归并。归并规则
+与"按单据编号升序串行"逐字段等价且与完成次序无关：区间取 min/max，
+并列极值取编号最小者（并列时来源单号小者胜），因此改正区间、合图判定和
+极值单号在任何完成顺序下都与串行结果一致。
 """
 
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 INF = math.inf
 
+# 并行撤单复算的进程池启动方式。
+#
+# 未显式设置时按当前进程状态自动选择：
+# * 单线程（脚本、测试、串行服务）-> fork：启动开销最低，且脚本直接调用
+#   compute() 也不要求 ``if __name__ == "__main__"`` 保护；
+# * 多线程（gunicorn gthread 等）-> forkserver：worker 由独立单线程进程孵化，
+#   不会把服务进程其他线程持有的锁带进子进程。
+# 环境变量 DATUM_MP_START_METHOD 可显式覆盖（fork / forkserver / spawn）。
+START_METHOD_ENV = "DATUM_MP_START_METHOD"
+PARALLELISM_ENV = "DATUM_PARALLELISM"
+
+
+def _default_start_method() -> str:
+    if not hasattr(os, "fork"):
+        return "spawn"
+    return "forkserver" if threading.active_count() > 1 else "fork"
+
 
 class ValidationError(ValueError):
     """联测单输入不合法。"""
+
+
+class ParallelComputeError(RuntimeError):
+    """并行撤单复算过程中有复算项失败（进程异常退出 / 池故障）。
+
+    抛出前已停止派发剩余复算项；调用方（存储层）负责回滚，现行单据与
+    改正表保持上一笔成功提交的状态。
+    """
 
 
 @dataclass(frozen=True)
@@ -98,6 +136,11 @@ class ComputeReport:
     contradictions: List[Contradiction]
     sheet_count: int
     point_count: int
+    # 本次核算的并行复算统计（便于页面/测试核对实际并行度）
+    parallelism: int = 1          # 生效的并行度 K
+    recompute_jobs: int = 0       # 需要逐单撤单复算的单据数
+    max_pending: int = 0          # 已派发但尚未归并的复算项峰值（<= K）
+    workers_used: int = 0         # 实际参与复算的进程数（1 表示串行/单进程）
 
     @property
     def ok(self) -> bool:
@@ -342,7 +385,240 @@ def _bounds_from_dist(d_fwd, d_rev, point: str):
     return lo, hi
 
 
-def compute(sheets: Sequence[Sheet], datum: str = "D0", span_limit: int = 20) -> ComputeReport:
+# --------------------------------------------------------------------------- #
+# 并行撤单复算
+#
+# 复算单位是"撤掉一张相关单据后，从基准重跑正向/反向两次最短路"。各项彼此
+# 独立、结果只与单据编号有关，因此可以派发到多个 CPU 核，完成即归并。
+# 归并规则（见 _apply_recompute）等价于按单据编号升序串行处理，且与完成
+# 次序无关，所以并行结果与串行逐字段一致。
+# --------------------------------------------------------------------------- #
+def resolve_parallelism(value: Optional[int] = None) -> int:
+    """解析并行度 K；显式参数优先，否则读环境变量，默认 1（串行）。"""
+    if value is None:
+        raw = os.environ.get(PARALLELISM_ENV, "1")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValidationError(
+                "%s 必须是不小于 1 的整数，当前为 %r" % (PARALLELISM_ENV, raw)
+            )
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError("并行度 K 必须是不小于 1 的整数，当前为 %r" % (value,))
+    return value
+
+
+def resolve_start_method() -> str:
+    """解析进程池启动方式；非法值快速失败。"""
+    method = os.environ.get(START_METHOD_ENV) or _default_start_method()
+    if method not in multiprocessing.get_all_start_methods():
+        raise ValidationError(
+            "%s=%r 不是本机可用的进程启动方式（可用：%s）"
+            % (START_METHOD_ENV, method,
+               "、".join(multiprocessing.get_all_start_methods()))
+        )
+    return method
+
+
+_WORKER_STATE: Dict[str, object] = {}
+
+
+def _init_recompute_worker(state: dict) -> None:
+    _WORKER_STATE.clear()
+    _WORKER_STATE.update(state)
+
+
+def _recompute_task(task: Tuple[int, str]):
+    """撤掉一张单据后重跑两次最短路，返回该单据在各点上的可行界。
+
+    返回 ``(序号, 单据号, [(lo, hi) 按 targets 顺序], pid)``；某点不可达时
+    该项为 ``(None, None)``。任务必须可 pickle，因此只用模块级函数。
+    """
+    idx, sid = task
+    st = _WORKER_STATE
+    hooks = st.get("hooks") or {}
+    trace_dir = hooks.get("trace_dir")
+    if trace_dir:
+        try:
+            open(os.path.join(trace_dir, "started-%s" % sid), "w").close()
+        except OSError:
+            pass
+    if hooks.get("fail_sid") == sid:
+        raise RuntimeError("联测单 %s 的撤单复算失败（测试注入）" % sid)
+    if hooks.get("crash_sid") == sid:
+        os._exit(97)  # 模拟复算子进程异常退出，供故障自测
+    delays = hooks.get("delay_s") or {}
+    if sid in delays:
+        time.sleep(float(delays[sid]))
+    points = st["points"]
+    arcs = st["arcs"]
+    adj = st["adj"]
+    rev_arcs = st["rev_arcs"]
+    rev_adj = st["rev_adj"]
+    datum = st["datum"]
+    df, _ = spfa(points, arcs, adj, datum, disabled_sheet=sid)
+    dr, _ = spfa(points, rev_arcs, rev_adj, datum, disabled_sheet=sid)
+    return idx, sid, [_bounds_from_dist(df, dr, p) for p in st["targets"]], os.getpid()
+
+
+def _apply_recompute(
+    results: Dict[str, NodeResult],
+    targets: Sequence[str],
+    sid: str,
+    bounds: Sequence[Tuple[Optional[int], Optional[int]]],
+) -> None:
+    """把一张单据的撤单复算结果并入稳健区间。
+
+    归并规则与原串行逐行等价，但**与完成次序无关**：
+    * 下界取更小者；上界取更大者；
+    * 与当前极值并列时不覆盖，除非该极值来源单号更大——等价于按单据编号
+      升序处理时"先到者胜"，因此并列极值时始终选编号最小者；
+    * 初始区间（现行区间）没有来源单号，并列时保留（与原实现一致）。
+    """
+    for p, (lo_e, hi_e) in zip(targets, bounds):
+        r = results[p]
+        if lo_e is None:
+            # 理论上非桥不会断开；防御性处理（最终统一排序）
+            if sid not in r.unbounded_on_removal:
+                r.unbounded_on_removal.append(sid)
+            continue
+        if lo_e < r.rob_lo or (
+            lo_e == r.rob_lo and r.min_lo_sheet is not None
+            and sid < r.min_lo_sheet
+        ):
+            r.rob_lo, r.min_lo_sheet = lo_e, sid
+        if hi_e > r.rob_hi or (
+            hi_e == r.rob_hi and r.max_hi_sheet is not None
+            and sid < r.max_hi_sheet
+        ):
+            r.rob_hi, r.max_hi_sheet = hi_e, sid
+
+
+def _recompute_parallel(
+    points, arcs, adj, rev_arcs, rev_adj, datum,
+    targets: Sequence[str],
+    sids: Sequence[str],
+    k: int,
+    results: Dict[str, NodeResult],
+    hooks: Optional[dict] = None,
+) -> Tuple[int, int]:
+    """多进程撤单复算，返回 (在途项峰值, 实际进程数)。
+
+    调度用滑动窗口：一次最多 K 项"已派发但尚未归并"，完成一项即归并、
+    随即续派下一项。归并由 ``_apply_recompute`` 保证与"按单据编号升序串行"
+    的 min/max 及并列取舍完全一致，因此完成次序不影响结果。
+
+    任一项失败（异常 / 子进程崩溃 / 池故障）即停止派发剩余项，等待在途项
+    收尾后抛 ``ParallelComputeError``；不会返回半成品。
+
+    ``hooks`` 仅供自测：fail_sid / crash_sid / delay_s / trace_dir。
+    """
+    state = {
+        "points": list(points),
+        "arcs": list(arcs),
+        "adj": {p: list(v) for p, v in adj.items()},
+        "rev_arcs": list(rev_arcs),
+        "rev_adj": {p: list(v) for p, v in rev_adj.items()},
+        "datum": datum,
+        "targets": list(targets),
+        "hooks": dict(hooks or {}),
+    }
+    method = resolve_start_method()
+    ctx = multiprocessing.get_context(method)
+    worker_pids: set = set()
+    dispatched = 0          # 已派发项数
+    merged = 0              # 已归并项数
+    max_pending = 0         # 峰值在途（已派发未归并）
+    failure: Optional[BaseException] = None
+
+    # 进程数不超过实际复算项数，避免为少量任务起大量进程
+    executor = ProcessPoolExecutor(
+        max_workers=min(k, len(sids)), mp_context=ctx,
+        initializer=_init_recompute_worker, initargs=(state,),
+    )
+    futures = {}
+    try:
+        while True:
+            # 窗口未满且未失败时续派；失败后不再派发任何新项
+            while (failure is None
+                   and dispatched < len(sids)
+                   and dispatched - merged < k):
+                idx = dispatched
+                try:
+                    fut = executor.submit(_recompute_task, (idx, sids[idx]))
+                except Exception as exc:  # 池已损坏 / 无法再起进程
+                    failure = ParallelComputeError(
+                        "撤单复算失败（单据 %s）：%s；已停止派发本次剩余复算"
+                        "并保留现行单据与改正表" % (sids[idx], exc)
+                    )
+                    break
+                futures[fut] = idx
+                dispatched += 1
+                max_pending = max(max_pending, dispatched - merged)
+
+            if merged >= len(sids):
+                break
+            if not futures:
+                if failure is not None:
+                    break
+                if dispatched < len(sids):
+                    continue
+                failure = ParallelComputeError(
+                    "撤单复算调度异常：尚有 %d 项未归并但已无在途任务"
+                    % (len(sids) - merged)
+                )
+                break
+
+            done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = futures.pop(fut)
+                try:
+                    got_idx, sid, bounds, pid = fut.result()
+                except Exception as exc:  # 含 worker 崩溃 / 池故障
+                    if failure is None:
+                        failure = ParallelComputeError(
+                            "撤单复算失败（单据 %s）：%s；已停止派发本次剩余复算"
+                            "并保留现行单据与改正表" % (sids[idx], exc)
+                        )
+                    continue
+                if got_idx != idx or sid != sids[idx]:
+                    if failure is None:
+                        failure = ParallelComputeError(
+                            "撤单复算结果与派发项不匹配（期望 %s，收到 %s）"
+                            % (sids[idx], sid)
+                        )
+                    continue
+                worker_pids.add(pid)
+                # 完成即归并（合并规则本身与次序无关）
+                _apply_recompute(results, targets, sid, bounds)
+                merged += 1
+
+            if failure is not None:
+                # 停止派发：取消尚未开始的项（在途项无法取消，等收尾）
+                for fut in list(futures):
+                    fut.cancel()
+    finally:
+        for fut in futures:
+            fut.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    if failure is not None:
+        raise failure
+    # 防御性兜底：未连通的撤单项统一按编号排序（与串行一致）
+    for r in results.values():
+        if r.unbounded_on_removal:
+            r.unbounded_on_removal.sort()
+    return max_pending, len(worker_pids)
+
+
+def compute(
+    sheets: Sequence[Sheet],
+    datum: str = "D0",
+    span_limit: int = 20,
+    parallelism: Optional[int] = None,
+    _hooks: Optional[dict] = None,
+) -> ComputeReport:
+    k = resolve_parallelism(parallelism)
     sheets = list(sheets)
     seen_ids = set()
     for s in sheets:
@@ -363,6 +639,7 @@ def compute(sheets: Sequence[Sheet], datum: str = "D0", span_limit: int = 20) ->
             contradictions=contradictions,
             sheet_count=len(sheets),
             point_count=len(points),
+            parallelism=k,
         )
 
     if not sheets:
@@ -370,7 +647,8 @@ def compute(sheets: Sequence[Sheet], datum: str = "D0", span_limit: int = 20) ->
                            rob_lo=0, rob_hi=0, status="OK")]
         nodes += [NodeResult(point=p, reachable=False, status="PENDING",
                              reason="尚未与港区基准联测") for p in points if p != datum]
-        return ComputeReport(datum, sorted(nodes, key=lambda r: r.point), [], 0, len(points))
+        return ComputeReport(datum, sorted(nodes, key=lambda r: r.point), [], 0,
+                             len(points), parallelism=k)
 
     # 2) 现行全图：正向最短路（上界）与反向图最短路（下界）
     rev_arcs = [Arc(arc.v, arc.u, arc.w, arc.sheet_id, arc.direction) for arc in arcs]
@@ -423,23 +701,35 @@ def compute(sheets: Sequence[Sheet], datum: str = "D0", span_limit: int = 20) ->
                                  if not any(sid in chain for chain in bridges_to_point.values()))
     # 注：桥单撤掉后连通分量改变，其影响已在 unbounded_on_removal 记录；
     # 对仍连通的点桥单不在其路径上，距离必然不变，故跳过。
-    for sid in non_bridge_relevant:
-        df, _ = spfa(points, arcs, adj, datum, disabled_sheet=sid)
-        dr, _ = spfa(points, rev_arcs, rev_adj, datum, disabled_sheet=sid)
-        for p, r in results.items():
-            if not r.reachable or p == datum:
-                continue
-            lo_e, hi_e = _bounds_from_dist(df, dr, p)
-            if lo_e is None:
-                # 理论上非桥不会断开；防御性处理
-                if sid not in r.unbounded_on_removal:
-                    r.unbounded_on_removal.append(sid)
+    targets = sorted(p for p, r in results.items() if r.reachable and p != datum)
+    jobs = len(non_bridge_relevant)
+    max_pending = 0
+    workers_used = 0
+    if jobs:
+        if k == 1 or jobs == 1:
+            # 串行：逐单复算并按编号升序归并，保持与原实现相同的并列取舍。
+            # 只有 1 个复算项时并行没有收益，也走这里（不建进程池）。
+            delays = (_hooks or {}).get("delay_s") or {}
+            for sid in non_bridge_relevant:
+                if sid in delays:  # 仅自测用：模拟该单复算耗时
+                    time.sleep(float(delays[sid]))
+                df, _ = spfa(points, arcs, adj, datum, disabled_sheet=sid)
+                dr, _ = spfa(points, rev_arcs, rev_adj, datum, disabled_sheet=sid)
+                _apply_recompute(
+                    results, targets, sid,
+                    [_bounds_from_dist(df, dr, p) for p in targets],
+                )
+            max_pending = 1
+            workers_used = 1
+            # 防御性兜底：与并行路径一致，断开撤单项按编号排序
+            for r in results.values():
+                if r.unbounded_on_removal:
                     r.unbounded_on_removal.sort()
-                continue
-            if lo_e < r.rob_lo:
-                r.rob_lo, r.min_lo_sheet = lo_e, sid
-            if hi_e > r.rob_hi:
-                r.rob_hi, r.max_hi_sheet = hi_e, sid
+        else:
+            max_pending, workers_used = _recompute_parallel(
+                points, arcs, adj, rev_arcs, rev_adj, datum, targets,
+                non_bridge_relevant, k, results, _hooks,
+            )
 
     # 7) 判定
     for p, r in results.items():
@@ -469,4 +759,6 @@ def compute(sheets: Sequence[Sheet], datum: str = "D0", span_limit: int = 20) ->
         r.reason = "可合图：稳健区间跨度 %d mm" % span
 
     ordered = [results[p] for p in points]
-    return ComputeReport(datum, ordered, [], len(sheets), len(points))
+    return ComputeReport(datum, ordered, [], len(sheets), len(points),
+                         parallelism=k, recompute_jobs=jobs,
+                         max_pending=max_pending, workers_used=workers_used)

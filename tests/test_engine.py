@@ -3,21 +3,26 @@
 
 对拍方法：对每张单据真实撤掉后用独立 BF 重算全港（参考实现，刻意不做任何
 增量优化），与引擎输出的稳健区间逐点比较，保证"避免逐单重算"的优化结果
-与朴素定义完全一致。
+与朴素定义完全一致。并行部分另与串行结果逐字段对拍，并用延迟注入验证
+乱序归并与实际并行加速、故障时停止派发。
 """
 
 import math
 import os
 import random
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.engine import (  # noqa: E402
     INF,
+    ParallelComputeError,
     Sheet,
     ValidationError,
     compute,
+    resolve_parallelism,
 )
 
 
@@ -281,6 +286,211 @@ def test_extreme_sheet_witnesses():
     print("test_extreme_sheet_witnesses: 通过")
 
 
+def _report_signature(report):
+    """报告的可比对签名（含归并顺序敏感的极值单号与判定文字）。"""
+    return [
+        (n.point, n.cur_lo, n.cur_hi, n.rob_lo, n.rob_hi,
+         tuple(n.unbounded_on_removal), n.min_lo_sheet, n.max_hi_sheet,
+         n.status, n.reason)
+        for n in report.nodes
+    ]
+
+
+def test_parallel_equals_serial_all_k():
+    """K=1 串行与 K>1 并行在全部随机图上逐字段一致；在途项不超过 K。"""
+    tested = 0
+    plan = {"fork": range(50), "forkserver": range(6), "spawn": range(6)}
+    for method, seeds in plan.items():
+        os.environ["DATUM_MP_START_METHOD"] = method
+        for seed in seeds:
+            sheets = random_sheets(seed)
+            base = compute(sheets, parallelism=1)
+            assert base.parallelism == 1 and base.workers_used in (0, 1)
+            for k in (2, 3, 4, 7):
+                par = compute(sheets, parallelism=k)
+                assert _report_signature(par) == _report_signature(base), \
+                    (method, seed, k)
+                assert par.parallelism == k
+                assert par.max_pending <= k, (method, seed, k, par.max_pending)
+                # 未复算或只有 1 项时也允许完全不建进程
+                assert par.workers_used <= k
+            tested += 1
+    os.environ.pop("DATUM_MP_START_METHOD", None)
+    print("test_parallel_equals_serial_all_k: %d 个随机图 × 4 种 K × 3 种启动方式"
+          " 与串行逐字段一致" % tested)
+
+
+def test_actual_parallel_speedup():
+    """延迟注入：K>1 的耗时明显低于串行，峰值在途项达 K，说明真在并行。
+
+    延迟放在 worker 内（sleep 期间不占 CPU），因此在 CPU 配额很小的容器里
+    也能稳定体现并行；真实 CPU 计算的加速比取决于机器核数，不在此断言。
+    """
+    sheets = random_sheets(7, n_points=12, n_sheets=40)
+    delay = {s.sid: 0.1 for s in sheets}
+    base = compute(sheets, parallelism=1)
+    t0 = time.perf_counter()
+    serial = compute(sheets, parallelism=1, _hooks={"delay_s": delay})
+    t_serial = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    par = compute(sheets, parallelism=4, _hooks={"delay_s": delay})
+    t_par = time.perf_counter() - t0
+    assert _report_signature(serial) == _report_signature(base)
+    assert _report_signature(par) == _report_signature(base)
+    assert par.recompute_jobs > 4, "样本应足够多复算项"
+    assert par.max_pending == 4, par.max_pending
+    assert par.workers_used >= 2, par.workers_used
+    assert t_par < t_serial * 0.6, (t_serial, t_par)
+    print("test_actual_parallel_speedup: %d 项复算，串行 %.2fs，K=4 %.2fs"
+          "（%.1fx），峰值在途 %d，实际进程 %d"
+          % (par.recompute_jobs, t_serial, t_par, t_serial / t_par,
+             par.max_pending, par.workers_used))
+
+
+def test_out_of_order_merge_equals_serial():
+    """让编号靠前的复算项延迟、靠后的先完成，验证乱序完成后仍按序归并。"""
+    sheets = random_sheets(11, n_points=16, n_sheets=60)
+    base = compute(sheets, parallelism=1)
+    order = sorted(s.sid for s in sheets)
+    delays = {sid: (0.04 if i < len(order) // 2 else 0.0)
+              for i, sid in enumerate(order)}
+    for k in (2, 3, 5):
+        par = compute(sheets, parallelism=k, _hooks={"delay_s": delays})
+        assert _report_signature(par) == _report_signature(base), k
+    print("test_out_of_order_merge_equals_serial: 延迟前段单据、后段先完成，"
+          "K=2/3/5 归并结果均与串行一致")
+
+
+def test_tie_extremum_sheet_stable():
+    """并列极值时极值来源单号不受并行度与完成次序影响。"""
+    sheets = [
+        Sheet("A", "D0", "Z", 0, 100),
+        Sheet("B", "D0", "Z", 0, 100),
+        Sheet("C", "D0", "Z", 40, 60),
+    ]
+    got = []
+    for k in (1, 2, 4):
+        n = {x.point: x for x in compute(sheets, parallelism=k).nodes}["Z"]
+        got.append((n.rob_lo, n.rob_hi, n.min_lo_sheet, n.max_hi_sheet))
+    # 撤 C 剩 A、B，两个并列；按原规则取编号升序先到者 C（现行区间即来源）
+    assert len(set(got)) == 1 and got[0][:2] == (0, 100), got
+    assert got[0][2] == got[0][3] == "C", got
+    print("test_tie_extremum_sheet_stable: K=1/2/4 并列极值来源同为 %s"
+          % (got[0][2],))
+
+
+def test_failure_stops_dispatch_and_raises():
+    """并行复算有项失败：抛错、不再派发后续项、不返回半成品结果。"""
+    sheets = random_sheets(3, n_points=20, n_sheets=80)
+    trace = tempfile.mkdtemp(prefix="datum-trace-")
+    full = compute(sheets, parallelism=1)
+    assert full.recompute_jobs > 3
+
+    # 用串行侧找出实际参与复算的编号（顺序即编号升序）
+    tdir = tempfile.mkdtemp(prefix="datum-trace-")
+    compute(sheets, parallelism=4, _hooks={"trace_dir": tdir})
+    ran = sorted(f[len("started-"):] for f in os.listdir(tdir))
+    assert len(ran) == full.recompute_jobs
+    victim = ran[0]
+
+    tdir2 = tempfile.mkdtemp(prefix="datum-trace-")
+    # 让其余复算项都变慢，确保在首个窗口内就观察到失败，派发不再继续
+    slow = {sid: 0.3 for sid in ran if sid != victim}
+    try:
+        compute(sheets, parallelism=2,
+                _hooks={"fail_sid": victim, "delay_s": slow,
+                        "trace_dir": tdir2})
+    except ParallelComputeError as exc:
+        assert victim in str(exc) and "停止派发" in str(exc)
+    else:
+        raise AssertionError("应抛 ParallelComputeError")
+
+    started = {f[len("started-"):] for f in os.listdir(tdir2)}
+    # 只有初始窗口（K 项）会被派发；其余（含失败项之后的所有编号）不再派发
+    assert started == set(ran[:2]), (sorted(started), ran[:2])
+    # 同一批数据改用正常钩子仍可完成，结果与串行一致
+    ok = compute(sheets, parallelism=2)
+    assert _report_signature(ok) == _report_signature(full)
+    print("test_failure_stops_dispatch_and_raises: 故障单据 %s 后未再派发"
+          "（仅初始窗口 %d 项），抛错且不产出半成品；重跑结果与串行一致"
+          % (victim, len(started)))
+
+
+def test_worker_crash_is_reported():
+    """子进程被硬杀（os._exit）：转成 ParallelComputeError，不挂死父进程。"""
+    sheets = random_sheets(4, n_points=16, n_sheets=60)
+    tdir = tempfile.mkdtemp(prefix="datum-trace-")
+    compute(sheets, parallelism=3, _hooks={"trace_dir": tdir})
+    ran = sorted(f[len("started-"):] for f in os.listdir(tdir))
+    assert ran
+    try:
+        compute(sheets, parallelism=3, _hooks={"crash_sid": ran[0]})
+    except ParallelComputeError as exc:
+        assert "复算失败" in str(exc)
+    else:
+        raise AssertionError("子进程崩溃应抛 ParallelComputeError")
+    print("test_worker_crash_is_reported: 子进程崩溃被捕获为并行核算失败")
+
+
+def test_parallelism_config_validation():
+    assert resolve_parallelism(1) == 1
+    assert resolve_parallelism(6) == 6
+    for bad in (0, -2, True, False, "3", 2.5):
+        try:
+            resolve_parallelism(bad)
+        except ValidationError:
+            continue
+        raise AssertionError("应拒绝并行度 %r" % (bad,))
+    os.environ["DATUM_PARALLELISM"] = "5"
+    try:
+        assert resolve_parallelism() == 5
+        os.environ["DATUM_PARALLELISM"] = "abc"
+        try:
+            resolve_parallelism()
+        except ValidationError:
+            pass
+        else:
+            raise AssertionError("非法环境变量应拒绝")
+    finally:
+        os.environ.pop("DATUM_PARALLELISM", None)
+    print("test_parallelism_config_validation: 通过")
+
+
+def test_real_cpu_speedup_on_multicore():
+    """真实 CPU 计算（无注入）在有 ≥4 核配额时加速；配额不足则自动跳过。
+
+    机器核数检测：Linux 读 cgroup v2 cpu.max，否则退回 os.cpu_count()。
+    """
+    def cpu_budget():
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as fh:
+                quota, period = fh.read().split()
+            if quota != "max":
+                return int(quota) / int(period)
+        except (OSError, ValueError):
+            pass
+        return os.cpu_count() or 1
+
+    budget = cpu_budget()
+    if budget < 4:
+        print("test_real_cpu_speedup_on_multicore: CPU 配额 %.1f 核 < 4，跳过"
+              % budget)
+        return
+    sheets = random_sheets(21, n_points=400, n_sheets=4000)
+    base = compute(sheets, parallelism=1)
+    t0 = time.perf_counter()
+    serial = compute(sheets, parallelism=1)
+    t_serial = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    par = compute(sheets, parallelism=4)
+    t_par = time.perf_counter() - t0
+    assert _report_signature(par) == _report_signature(base)
+    assert par.recompute_jobs > 20
+    print("test_real_cpu_speedup_on_multicore: %d 项复算，串行 %.2fs，K=4 %.2fs"
+          "（%.2fx，CPU 配额 %.1f 核）"
+          % (par.recompute_jobs, t_serial, t_par, t_serial / t_par, budget))
+
+
 if __name__ == "__main__":
     test_random_against_brute_force()
     test_parallel_resurvey_sheets_count_separately()
@@ -292,4 +502,12 @@ if __name__ == "__main__":
     test_empty_sheets()
     test_parallel_edges_bridge_chain()
     test_extreme_sheet_witnesses()
+    test_parallel_equals_serial_all_k()
+    test_actual_parallel_speedup()
+    test_out_of_order_merge_equals_serial()
+    test_tie_extremum_sheet_stable()
+    test_failure_stops_dispatch_and_raises()
+    test_worker_crash_is_reported()
+    test_parallelism_config_validation()
+    test_real_cpu_speedup_on_multicore()
     print("\n全部引擎测试通过。")

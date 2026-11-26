@@ -2,7 +2,9 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    DATUM_DB=/data/datum.db
+    DATUM_DB=/data/datum.db \
+    DATUM_PARALLELISM=1 \
+    DATUM_MP_START_METHOD=forkserver
 
 WORKDIR /app
 

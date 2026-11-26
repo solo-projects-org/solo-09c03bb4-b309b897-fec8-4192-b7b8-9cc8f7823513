@@ -19,7 +19,15 @@ import sqlite3
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .engine import ComputeReport, NodeResult, Sheet, ValidationError, compute
+from .engine import (
+    ComputeReport,
+    NodeResult,
+    ParallelComputeError,
+    Sheet,
+    ValidationError,
+    compute,
+    resolve_parallelism,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sheets (
@@ -55,11 +63,24 @@ class ContradictionError(StorageError):
         super().__init__("高差互相矛盾，存在冲突闭环，已保留现行单据与改正表")
 
 
+class ComputeFailedError(StorageError):
+    """核算阶段失败（并行复算子进程崩溃 / 池故障等），已回滚。
+
+    与普通 StorageError 的区别：这是核算失败而非保存失败，返回 500 并同样
+    保证现行单据与改正表不变；下一笔合法提交可重新并行核算。
+    """
+
+
 class Store:
-    def __init__(self, db_path: str, datum: str = "D0", span_limit: int = 20):
+    def __init__(self, db_path: str, datum: str = "D0", span_limit: int = 20,
+                 parallelism: int = 1, mp_hooks: Optional[dict] = None):
         self.db_path = db_path
         self.datum = datum
         self.span_limit = span_limit
+        # 并行度 K：1 为串行；>1 时撤单复算最多 K 项已派发未归并。
+        self.parallelism = resolve_parallelism(parallelism)
+        # 仅供自测的并行故障/延迟注入钩子
+        self.mp_hooks = dict(mp_hooks or {})
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         # 建库/建表与初始空快照在一个连接内完成
         conn = self._connect()
@@ -74,7 +95,8 @@ class Store:
                 (SPAN_LIMIT_KEY, str(span_limit)),
             )
             if conn.execute("SELECT 1 FROM snapshots WHERE id = 1").fetchone() is None:
-                empty_report = compute([], datum=datum, span_limit=span_limit)
+                empty_report = compute([], datum=datum, span_limit=span_limit,
+                                       parallelism=self.parallelism)
                 conn.execute(
                     "INSERT INTO snapshots(id, payload, computed_at) VALUES (1, ?, ?)",
                     (json.dumps(self._serialize_report(empty_report), ensure_ascii=False),
@@ -137,6 +159,19 @@ class Store:
             conn.close()
 
     # ------------------------------------------------------------------ #
+    def _compute(self, sheets: Sequence[Sheet]) -> ComputeReport:
+        """调用引擎核算；并行复算失败转成存储层错误，交由事务回滚。"""
+        try:
+            return compute(
+                sheets,
+                datum=self.datum,
+                span_limit=self.span_limit,
+                parallelism=self.parallelism,
+                _hooks=self.mp_hooks or None,
+            )
+        except ParallelComputeError as exc:
+            raise ComputeFailedError(str(exc)) from exc
+
     @classmethod
     def _serialize_report(cls, report: ComputeReport) -> dict:
         return {
@@ -152,6 +187,10 @@ class Store:
                 for c in report.contradictions
             ],
             "nodes": [cls._node_to_dict(n) for n in report.nodes],
+            "parallelism": report.parallelism,
+            "recompute_jobs": report.recompute_jobs,
+            "max_pending": report.max_pending,
+            "workers_used": report.workers_used,
         }
 
     @staticmethod
@@ -228,7 +267,7 @@ class Store:
             ordered = [merged[k] for k in sorted(merged)]
 
             self._write_sheets(conn, ordered)
-            report = compute(ordered, datum=self.datum, span_limit=self.span_limit)
+            report = self._compute(ordered)
             if not report.ok:
                 raise ContradictionError(report)
             conn.execute(
@@ -240,7 +279,7 @@ class Store:
             )
             conn.commit()
             return report, ordered
-        except (ContradictionError, ValidationError):
+        except (ContradictionError, ValidationError, ComputeFailedError):
             conn.rollback()
             raise
         except sqlite3.Error as exc:
@@ -258,7 +297,7 @@ class Store:
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._write_sheets(conn, list(sheets))
-            report = compute(list(sheets), datum=self.datum, span_limit=self.span_limit)
+            report = self._compute(list(sheets))
             if not report.ok:
                 raise ContradictionError(report)
             conn.execute(
@@ -270,11 +309,14 @@ class Store:
             )
             conn.commit()
             return report
-        except (ContradictionError,):
+        except (ContradictionError, ComputeFailedError):
             conn.rollback()
             raise
         except sqlite3.Error as exc:
             conn.rollback()
             raise StorageError(str(exc)) from exc
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()

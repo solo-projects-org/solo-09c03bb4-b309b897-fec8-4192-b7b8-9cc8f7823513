@@ -9,7 +9,13 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.engine import Sheet, ValidationError  # noqa: E402
-from app.storage import ContradictionError, Store, StorageError  # noqa: E402
+from app.sample_data import SAMPLE_SHEETS  # noqa: E402
+from app.storage import (  # noqa: E402
+    ComputeFailedError,
+    ContradictionError,
+    Store,
+    StorageError,
+)
 from app.webapp import create_app  # noqa: E402
 
 
@@ -195,10 +201,10 @@ def test_read_during_write_uses_old_snapshot():
     release = threading.Event()
     original_compute = storage_mod.compute
 
-    def blocking_compute(sheets, datum, span_limit):
+    def blocking_compute(sheets, datum, span_limit, **kwargs):
         entered.set()
         release.wait(timeout=5)
-        return original_compute(sheets, datum=datum, span_limit=span_limit)
+        return original_compute(sheets, datum=datum, span_limit=span_limit, **kwargs)
 
     storage_mod.compute = blocking_compute
     errors = []
@@ -228,6 +234,95 @@ def test_read_during_write_uses_old_snapshot():
     print("test_read_during_write_uses_old_snapshot: 通过")
 
 
+def test_parallel_config_via_env_and_app():
+    """并行度可由环境变量/构造参数配置，并出现在改正表快照中。"""
+    old = {k: os.environ.get(k) for k in ("DATUM_PARALLELISM", "DATUM_MP_START_METHOD")}
+    os.environ["DATUM_PARALLELISM"] = "3"
+    os.environ["DATUM_MP_START_METHOD"] = "fork"
+    try:
+        app = create_app(db_path=_tmp_db())
+        client = app.test_client()
+        r = client.post("/api/sample")
+        assert r.status_code == 201, r.data
+        snap = client.get("/api/table").get_json()
+        assert snap["parallelism"] == 3
+        assert snap["recompute_jobs"] == 5
+        assert 1 <= snap["max_pending"] <= 3
+        assert snap["workers_used"] <= 3
+        html = client.get("/").get_data(as_text=True)
+        assert "并行度" in html and "K=3" in html
+        app.config["STORE"].close()
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    # 非法 K 立即报错，不落库
+    try:
+        create_app(db_path=_tmp_db(), parallelism=0)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("K=0 应被拒绝")
+    print("test_parallel_config_via_env_and_app: 通过")
+
+
+def test_parallel_failure_keeps_data_then_next_submit_works():
+    """并行复算失败：报错、现行单据与改正表不变；下一笔合法提交仍可并行核算。"""
+    db = _tmp_db()
+    store = Store(db, parallelism=4)
+    store.replace_all(SAMPLE_SHEETS)
+    good_snap = store.latest_snapshot()
+    good_sheets = [s.sid for s in store.list_sheets()]
+
+    trace = tempfile.mkdtemp(prefix="datum-trace-")
+    from app.engine import compute as engine_compute
+    engine_compute(SAMPLE_SHEETS, parallelism=4,
+                   _hooks={"trace_dir": trace})
+    ran = sorted(f[len("started-"):] for f in os.listdir(trace))
+    assert len(ran) == 5
+    victim = ran[1]
+
+    store.mp_hooks = {"fail_sid": victim}
+    try:
+        store.submit_batch([Sheet("N1", "D0", "Z1", 98, 102)])
+    except ComputeFailedError as exc:
+        assert victim in str(exc)
+    else:
+        raise AssertionError("应抛 ComputeFailedError")
+    finally:
+        store.mp_hooks = {}
+    # 现行数据原样
+    assert [s.sid for s in store.list_sheets()] == good_sheets
+    assert store.latest_snapshot() == good_snap
+
+    # 下一笔合法提交仍走并行并成功
+    report, _ = store.submit_batch([Sheet("N2", "D0", "Z1", 98, 102)])
+    assert report.ok and report.parallelism == 4
+    assert report.recompute_jobs >= 5 and report.max_pending >= 2
+    assert len(store.list_sheets()) == len(good_sheets) + 1
+    store.close()
+
+    # Web 层同样返回 500 且保留旧快照
+    app = create_app(db_path=db, parallelism=4)
+    app.config["STORE"].mp_hooks = {"fail_sid": victim}
+    client = app.test_client()
+    snap_before = client.get("/api/table").get_json()
+    r = client.post("/api/sheets", json={"sheets": [
+        {"sid": "N3", "point_a": "D0", "point_b": "Z1", "lo": 98, "hi": 102}]})
+    assert r.status_code == 500, r.data
+    assert client.get("/api/table").get_json() == snap_before
+    assert "N3" not in [s["sid"] for s in client.get("/api/sheets").get_json()["sheets"]]
+    # 清掉故障钩子后同一应用可继续提交
+    app.config["STORE"].mp_hooks = {}
+    r = client.post("/api/sheets", json={"sheets": [
+        {"sid": "N3", "point_a": "D0", "point_b": "Z1", "lo": 98, "hi": 102}]})
+    assert r.status_code == 201, r.data
+    app.config["STORE"].close()
+    print("test_parallel_failure_keeps_data_then_next_submit_works: 通过")
+
+
 if __name__ == "__main__":
     test_store_empty_init_snapshot()
     test_add_replace_and_persist()
@@ -239,4 +334,6 @@ if __name__ == "__main__":
     test_flask_contradiction_returns_409_and_keeps_state()
     test_sample_endpoint_guards_nonempty_db()
     test_read_during_write_uses_old_snapshot()
+    test_parallel_config_via_env_and_app()
+    test_parallel_failure_keeps_data_then_next_submit_works()
     print("\n全部存储/Web 测试通过。")
